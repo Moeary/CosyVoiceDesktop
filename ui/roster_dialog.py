@@ -148,7 +148,8 @@ class RosterReviewDialog(MessageBoxBase):
 class RoleTableDialog(MessageBoxBase):
     """名单确认后选择角色表的参考音频来源。"""
 
-    def __init__(self, character_count: int, has_voice_configs: bool, library_dir: str = '', parent=None):
+    def __init__(self, character_count: int, has_voice_configs: bool, library_dir: str = '', parent=None,
+                 tones: dict = None):
         super().__init__(parent)
         self.titleLabel = SubtitleLabel("生成角色表", self)
         tip = BodyLabel(
@@ -157,6 +158,16 @@ class RoleTableDialog(MessageBoxBase):
         tip.setWordWrap(True)
         self.viewLayout.addWidget(self.titleLabel)
         self.viewLayout.addWidget(tip)
+
+        variants = [(name, s) for name, t in (tones or {}).items() for s in t['styles'] if not s['base']]
+        if variants:
+            # 语气导演的结果：每种非常态语气会多一条“角色·语气”配置，参考音频与角色相同
+            preview = '；'.join(f"{name}·{s['name']}（{s['lines']} 句）" for name, s in variants[:6])
+            tone_tip = CaptionLabel(
+                f"语气导演为 {len({n for n, _ in variants})} 个角色分出 {len(variants)} 种语气变体：{preview}"
+                f"{'…' if len(variants) > 6 else ''}。每种变体会另建一条指令控制配置，参考音频与角色本身相同。", self)
+            tone_tip.setWordWrap(True)
+            self.viewLayout.addWidget(tone_tip)
 
         self.group = QButtonGroup(self)
         self.manualRadio = RadioButton("生成角色表，参考音频和参考文本由我自己填写", self)

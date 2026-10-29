@@ -190,31 +190,50 @@ def style_instruction(voice_style: str) -> str:
     return f"请用{style}的语气说这句话。" if style else ''
 
 
+def tone_shade(color: str, step: int) -> str:
+    """语气变体用角色本色的深浅区分：第 1、3 种变浅，第 2、4 种变深。"""
+    try:
+        rgb = [int(color[i:i + 2], 16) for i in (1, 3, 5)]
+    except (TypeError, ValueError):
+        return color
+    amount = 0.3 * ((step + 1) // 2)
+    target = 255 if step % 2 else 0
+    return '#' + ''.join(f"{round(c + (target - c) * min(amount, 0.8)):02X}" for c in rgb)
+
+
+def tone_config_name(character: str, tone: str) -> str:
+    return f"{character}·{tone}"
+
+
 def build_role_table(characters: List[dict], matches: Optional[Dict[str, dict]] = None,
                      voices: Optional[Dict[str, VoiceCandidate]] = None, narrator_config: str = '',
-                     include_system: bool = False, existing_names=()) -> List[dict]:
-    """生成角色表行（与 VoiceConfig.to_dict 同字段，另带 character / source / reason）。
+                     include_system: bool = False, existing_names=(),
+                     existing_configs: Optional[Dict[str, dict]] = None) -> List[dict]:
+    """生成角色表行（与 VoiceConfig.to_dict 同字段，另带 character / source / reason / tone）。
 
-    模式：有语气 → 指令控制（参考音频定音色，语气指令定说法）；有参考文本 → 零样本复制；只有音频 → 精细控制。
-    旁白已有默认音色配置时不再新建，直接复用。
+    模式：有语气指令 → 指令控制（参考音频定音色，语气指令定说法；缺音频时等用户补）；
+    有参考文本 → 零样本复制；只有音频 → 精细控制。旁白已有默认音色配置时不再新建，直接复用。
+    角色带语气表（语气导演的结果）时，常态用角色本身那一行，其余每种语气再加一行“角色·语气”，
+    参考音频相同，只换语气指令；角色沿用已有同名配置时，语气变体也沿用它的参考音频。
     """
     matches = matches or {}
     voices = voices or {}
+    existing_configs = existing_configs or {}
     rows = []
-    existing = set(existing_names)
+    existing = set(existing_names) | set(existing_configs)
 
-    def add_row(name, voice_style='', reason=''):
+    def add_row(name, voice_style='', reason='', instruct=None):
         match = matches.get(name)
         clip = voices.get(match['speaker']) if match else None
         audio, text = (clip.path, clip.text) if clip else ('', '')
-        instruct = style_instruction(voice_style)
-        if instruct and audio:
+        instruct = style_instruction(voice_style) if instruct is None else instruct
+        if instruct:
             mode = '指令控制'
         elif audio and not text:
             mode = '精细控制'
         else:
             mode = '零样本复制'
-        rows.append({
+        row = {
             'name': name,
             'mode': mode,
             'prompt_text': text,
@@ -225,20 +244,45 @@ def build_role_table(characters: List[dict], matches: Optional[Dict[str, dict]] 
             'source': (match or {}).get('source', 'manual'),
             'reason': (match or {}).get('reason', reason),
             'voice_speaker': (match or {}).get('speaker', ''),
-        })
+        }
+        rows.append(row)
+        return row
 
     if not narrator_config:
         add_row(NARRATOR, reason='旁白')
     if include_system:
         add_row(SYSTEM, voice_style='平稳的电子播报', reason='系统提示')
     for character in characters:
-        add_row(character['name'], character.get('voice_style', ''))
+        styles = (character.get('tones') or {}).get('styles') or []
+        base = next((s for s in styles if s.get('base')), None)
+        row = add_row(character['name'], character.get('voice_style', ''),
+                      instruct=base['instruct'] if base and base.get('instruct') else None)
+        if base:
+            row['tone'] = ''
+        source = existing_configs.get(row['name']) or row
+        variants = [s for s in styles if not s.get('base')]
+        for step, style in enumerate(variants, 1):
+            rows.append({
+                **row,
+                'name': tone_config_name(row['name'], style['name']),
+                'mode': '指令控制',
+                'prompt_text': source.get('prompt_text', ''),
+                'prompt_audio': source.get('prompt_audio', ''),
+                'instruct_text': style['instruct'],
+                'color': tone_shade(source.get('color') or row['color'], step),
+                'tone': style['name'],
+                'reason': f"{style['lines']} 句{style['name']}的台词",
+            })
     return rows
 
 
 def speaker_to_config(rows: List[dict], narrator_config: str = '') -> Dict[str, str]:
-    """分角结果里的说话人 → 角色表里的配置名；旁白（以及没有单独配置的系统）用默认旁白配置。"""
-    mapping = {row['character']: row['name'] for row in rows}
+    """分角结果里的说话人 → 角色表里的配置名；语气变体以“角色·语气”为键。
+    旁白（以及没有单独配置的系统）用默认旁白配置。"""
+    mapping = {}
+    for row in rows:
+        key = tone_config_name(row['character'], row['tone']) if row.get('tone') else row['character']
+        mapping[key] = row['name']
     narrator = mapping.get(NARRATOR) or narrator_config
     mapping.setdefault(NARRATOR, narrator)
     mapping.setdefault(SYSTEM, narrator)

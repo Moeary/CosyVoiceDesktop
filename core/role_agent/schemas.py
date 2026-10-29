@@ -128,3 +128,22 @@ class RosterRevision(BaseModel):
     recheck: List[str] = Field(default_factory=list, description="台词归属需要重新判断的角色规范名：新增、拆分或身份变化的角色")
     notes: str = Field(default='', description="更新后给标注员的注意事项，不超过 120 字")
     reply: str = Field(default='', description="一句话告诉用户这次改了什么")
+
+
+# ---------- Director：每个角色逐句定语气（CosyVoice3 指令控制） ----------
+
+class ToneStyle(BaseModel):
+    name: str = Field(description="2~4 字的语气名，如 平静、生气、哽咽、慌张、低声")
+    instruct: str = Field(description="指令控制用的一句话，格式“请用……的语气说这句话。”，只写语气/情绪/音量/语速，不超过 30 字")
+
+
+class LineTone(BaseModel):
+    id: int
+    tone: str = Field(description="tones 中的语气名")
+    reason: str = Field(default='', description="不超过 12 字的依据，如 提示语“怒道”")
+
+
+class ToneDirection(BaseModel):
+    base: str = Field(description="这个角色最常用的语气名，必须出现在 tones 里")
+    tones: List[ToneStyle] = Field(description="语气表：base 加上原文有依据、听感明显不同的其他语气")
+    lines: List[LineTone] = Field(default_factory=list, description="只列语气不是 base 的台词；没列出的按 base 读")

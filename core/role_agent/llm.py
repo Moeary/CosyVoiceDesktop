@@ -6,6 +6,7 @@
 import json
 import os
 import re
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Type, TypeVar
@@ -19,6 +20,7 @@ MAX_OUTPUT_TOKENS = 8192
 ENV_KEY_NAMES =("OPENROUTER_API_KEY", "OpenRouter_API_KEY", "OPENROUTER_KEY")
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+_USAGE_LOCK = threading.Lock()
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -237,10 +239,12 @@ def accumulate_usage(usage: Optional[dict], message, node: str = ''):
     if usage is None or message is None:
         return
     delta = message_usage(message)
-    buckets = [usage]
-    if node:
-        buckets.append(usage.setdefault('by_node', {}).setdefault(node, {}))
-    for bucket in buckets:
-        for key in USAGE_FIELDS:
-            bucket[key] = bucket.get(key, 0) + delta[key]
+    # 语气导演的并行节点会在多个线程里同时累加
+    with _USAGE_LOCK:
+        buckets = [usage]
+        if node:
+            buckets.append(usage.setdefault('by_node', {}).setdefault(node, {}))
+        for bucket in buckets:
+            for key in USAGE_FIELDS:
+                bucket[key] = bucket.get(key, 0) + delta[key]
 

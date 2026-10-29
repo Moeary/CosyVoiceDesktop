@@ -157,7 +157,9 @@ class RoleTableWorker(QThread):
             if self.choice == 'existing':
                 self.progress.emit("为角色挑选已有音色...")
                 mapping = self.service.cast_to_existing(self.session, self.voice_configs)
-                self.finished_table.emit({'choice': 'existing', 'mapping': {k: v['voice'] for k, v in mapping.items()}})
+                result = self.service.tone_rows_for_existing(
+                    self.session.state, {k: v['voice'] for k, v in mapping.items()}, self.voice_configs)
+                self.finished_table.emit({'choice': 'existing', **result})
                 return
             result = self.service.build_role_table(
                 self.session.state, self.voice_configs,

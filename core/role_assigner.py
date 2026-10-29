@@ -401,6 +401,7 @@ class RoleAssignmentService:
             max_review_steps=int(self.config_manager.get('llm_agent_review_steps', 10) or 0),
             auto_cast=bool(self.config_manager.get('llm_agent_auto_cast', True)),
             skill=skill,
+            tone_direction=bool(self.config_manager.get('llm_agent_tone_direction', False)),
         )
         return agent, skill, settings
 
@@ -442,8 +443,10 @@ class RoleAssignmentService:
         )
 
         stats = character_stats(state['roster'], state['labels'], state['segments'])
+        tones = state.get('tones') or {}
         characters = sorted(
-            ({**c, 'lines': stats[c['name']]['lines']} for c in state['roster'] if stats[c['name']]['lines']),
+            ({**c, 'lines': stats[c['name']]['lines'], 'tones': tones.get(c['name'])}
+             for c in state['roster'] if stats[c['name']]['lines']),
             key=lambda c: -c['lines'],
         )
         speaker_names = list((voice_configs or {}).keys())
@@ -462,23 +465,46 @@ class RoleAssignmentService:
                 prompt=(skill.prompts.get('librarian', '') if skill else ''), progress=progress,
             )
 
-        rows = build_role_table(characters, matches, voices, narrator_config, include_system, speaker_names)
+        rows = build_role_table(characters, matches, voices, narrator_config, include_system,
+                                existing_configs=dict(zip(speaker_names, self._voice_config_dicts(voice_configs))))
         existing = set(speaker_names)
+        base_rows = [row for row in rows if not row.get('tone')]
         return {
             'rows': rows,
             'mapping': speaker_to_config(rows, narrator_config),
             'library_voices': len(voices),
-            'matched': [row['name'] for row in rows if row['prompt_audio'] and row['name'] not in existing],
-            'missing': [row['name'] for row in rows if not row['prompt_audio'] and row['name'] not in existing],
-            'reused': [row['name'] for row in rows if row['name'] in existing],
+            'matched': [row['name'] for row in base_rows if row['prompt_audio'] and row['name'] not in existing],
+            'missing': [row['name'] for row in base_rows if not row['prompt_audio'] and row['name'] not in existing],
+            'reused': [row['name'] for row in base_rows if row['name'] in existing],
+            'variants': [row['name'] for row in rows if row.get('tone')],
         }
+
+    def tone_rows_for_existing(self, state: dict, mapping: Dict[str, str], voice_configs: Dict[str, Any]) -> dict:
+        """映射到已有音色配置时，为语气变体复制一份所映射配置的参考音频，只换语气指令。"""
+        from .role_agent.role_table import tone_config_name, tone_shade
+
+        configs = dict(zip(voice_configs.keys(), self._voice_config_dicts(voice_configs)))
+        rows, extra = [], {}
+        for character, tone in (state.get('tones') or {}).items():
+            source = configs.get(mapping.get(character, ''))
+            if not source:
+                continue
+            for step, style in enumerate([s for s in tone['styles'] if not s['base']], 1):
+                name = tone_config_name(source['name'], style['name'])
+                rows.append({**source, 'name': name, 'mode': '指令控制', 'instruct_text': style['instruct'],
+                             'color': tone_shade(source.get('color', ''), step), 'character': character,
+                             'tone': style['name']})
+                extra[tone_config_name(character, style['name'])] = name
+        return {'rows': rows, 'mapping': {**mapping, **extra}, 'variants': [row['name'] for row in rows]}
 
     @staticmethod
     def remap_assignments(assignments: List[dict], mapping: Dict[str, str]) -> List[dict]:
-        """按 说话人 → 配置名 改写每段的建议配置，角色控制台据此自动映射。"""
+        """按 说话人（·语气）→ 配置名 改写每段的建议配置，角色控制台据此自动映射。"""
         remapped = []
         for item in assignments:
-            voice = mapping.get(item.get('speaker_label') or item.get('speaker') or '', '')
+            speaker = item.get('speaker_label') or item.get('speaker') or ''
+            tone = item.get('tone') or ''
+            voice = (mapping.get(f"{speaker}·{tone}") if tone else '') or mapping.get(speaker, '')
             remapped.append({**item, 'suggested_voice': voice or item.get('suggested_voice', '')})
         return remapped
 
@@ -494,17 +520,26 @@ class RoleAssignmentService:
 
     def _agent_result(self, state, agent, skill, settings, segments, speaker_names, fallback_speaker) -> dict:
         voice_mapping = state.get('voice_mapping', {})
+        tones = state.get('tones') or {}
         source_segments = []
         for segment in state['segments']:
             label = state['labels'][segment['id']]
+            tone = label.get('tone', '')
+            base = (tones.get(label['speaker']) or {}).get('base', '')
+            group = _build_group_name(label['category'], label['speaker'])
             source_segments.append({
+                # 非常态语气单独成组，才能映射到“角色·语气”配置
+                'group_name': f"{group} · {tone}" if tone and tone != base else group,
+                'tone': tone,
+                'tone_reason': label.get('tone_reason', ''),
                 'text': segment['text'],
                 'start': segment['start'],
                 'end': segment['end'],
                 'category': label['category'],
                 'speaker_label': label['speaker'],
                 'confidence': label.get('confidence'),
-                'reason': label.get('reason', ''),
+                'reason': label.get('reason', '') + (
+                    f"；语气 {tone}：{label['tone_reason']}" if label.get('tone_reason') else ''),
                 'suggested_voice': (voice_mapping.get(label['speaker']) or {}).get('voice', ''),
             })
 
@@ -517,6 +552,7 @@ class RoleAssignmentService:
             'roster': state.get('roster', []),
             'voice_mapping': voice_mapping,
             'remaining_issues': state.get('issues', []),
+            'tones': tones,
             'agent_trace': state.get('trace', []),
             'usage': agent.usage,
             'skill': skill.info(),
@@ -658,6 +694,8 @@ class RoleAssignmentService:
                 'confidence': confidence,
                 'reason': reason or ('模型未返回该段说明，已按当前分类展示' if item else '模型未返回该段，已按默认分类补齐'),
                 'text': str(item.get('text') or '').strip(),
+                'tone': str(item.get('tone') or ''),
+                'tone_reason': str(item.get('tone_reason') or ''),
                 'current_speaker': current_speaker,
                 'start': item.get('start'),
                 'end': item.get('end'),

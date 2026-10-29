@@ -30,6 +30,14 @@ DEFAULT_PARAMS: Dict[str, Any] = {
     'max_replan': 1,
     # 重规划的推理强度（同 review_reasoning_effort）
     'replan_reasoning_effort': '',
+    # 语气导演（需在设置里手动开启）：台词数不少于 tone_min_lines 的角色各开一个并行节点逐句定语气；
+    # 每个角色最多 tone_max_variants 种语气（含常态），台词超过 tone_batch_lines 时分几次定
+    'tone_min_lines': 2,
+    'tone_max_variants': 4,
+    'tone_batch_lines': 60,
+    'tone_reasoning_effort': '',
+    # 同时进行的模型请求数上限（并行节点）
+    'max_concurrency': 4,
 }
 
 

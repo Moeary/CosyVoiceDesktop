@@ -467,7 +467,7 @@ class CosyVoiceProApp(FluentWindow):
         voice_configs = self.voice_interface.get_voice_configs()
         dialog = RoleTableDialog(
             len(result.get('roster') or []), bool(voice_configs),
-            self.config_manager.get('voice_library_dir', ''), self,
+            self.config_manager.get('voice_library_dir', ''), self, tones=result.get('tones'),
         )
         if not dialog.exec():
             return
@@ -484,7 +484,7 @@ class CosyVoiceProApp(FluentWindow):
 
     def on_role_table_ready(self, result: dict):
         self._role_idle()
-        if result['choice'] != 'existing':
+        if result.get('rows'):
             project = self.config_manager.get('project_name', 'project') or 'project'
             path = os.path.join('.', 'config', f"角色表_{project}.json")
             self.voice_interface.merge_role_table(result['rows'], path)
@@ -495,13 +495,15 @@ class CosyVoiceProApp(FluentWindow):
         applied = self.text_interface.apply_current_ai_assignments(clear_existing=True)
         unmapped = self.text_interface.get_ai_unmapped_groups()
 
+        variants = result.get('variants') or []
+        tone_note = f"另为语气变体新建了 {len(variants)} 条指令控制配置（如 {variants[0]}）。" if variants else ''
         if result['choice'] == 'existing':
-            content = f"已按现有音色配置写入 {applied} 个片段的角色标签。"
+            content = f"已按现有音色配置写入 {applied} 个片段的角色标签。" + tone_note
         else:
             content = (
-                f"角色表已生成（{len(result['rows'])} 个角色，{len(result['matched'])} 个自动匹配了参考音频"
+                f"角色表已生成（{len(result['rows']) - len(variants)} 个角色，{len(result['matched'])} 个自动匹配了参考音频"
                 + (f"，{len(result['reused'])} 个沿用已有配置" if result['reused'] else '')
-                + f"），并写入 {applied} 个片段的角色标签。"
+                + f"），并写入 {applied} 个片段的角色标签。" + tone_note
             )
             if result['missing']:
                 content += f"{'、'.join(result['missing'][:5])}{'等' if len(result['missing']) > 5 else ''}还缺参考音频，请在语音设置中补全后点击“应用配置”，再一键运行。"

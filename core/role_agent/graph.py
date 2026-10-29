@@ -10,6 +10,9 @@
     review_tools  执行校对员的工具调用
     replan_cast   重规划：校对员/标注员新增了角色，或用户提出意见时，修订角色表并只重标受影响的批次
     roster_review 人工确认（interactive）：暂停并交出角色名单，用户确认或提出意见后继续
+    direct_tone   语气导演（tone_direction，可选）：名单定下后每个角色各开一个并行节点（Send），
+                  逐句判断语气，给出 CosyVoice3 指令控制用的语气指令
+    merge_tones   汇总各角色的语气表：限制每个角色的语气种数，把语气写进每句台词的标签
     cast_voices   可选：把角色映射到已有的本地音色配置（没有音色配置时跳过）
 
 interactive 模式需要 checkpointer（见 session.py），中途失败可以从最近的检查点续跑。
@@ -19,16 +22,18 @@ interactive 模式需要 checkpointer（见 session.py），中途失败可以�
 import json
 import operator
 import re
+from collections import Counter
 from typing import Annotated, Any, Callable, Dict, List, Optional, TypedDict
 
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import interrupt
+from langgraph.types import Send, interrupt
 
 from ..role_assigner import _normalize_name
 from .llm import LLMSettings, accumulate_usage, build_chat_model, invoke_structured
+from .role_table import style_instruction
 from .schemas import (
-    REVIEW_TOOLS, CastPlan, ChunkLabels, RosterRevision, VoiceCasting,
+    REVIEW_TOOLS, CastPlan, ChunkLabels, RosterRevision, ToneDirection, VoiceCasting,
 )
 from . import checks
 from .segmenter import chunk_segments, split_segments
@@ -49,6 +54,14 @@ PRONOUNS = {
 PROFILE_FIELD_NAMES = {'gender': '性别', 'age': '年龄', 'traits': '特征', 'voice_style': '语气'}
 PROFILE_FIELDS = tuple(PROFILE_FIELD_NAMES)
 SPEAKING = {'对话', '心理'}
+DEFAULT_TONE = '常态'
+
+# 旧版 Skill 没有 director 段落时使用
+DIRECTOR_PROMPT = (
+    "你是有声书的配音导演，为一个角色的每句台词定语气。参考音频决定音色，你写的指令决定说法，"
+    "所以指令只写语气、情绪、音量、语速。先定语气表：base 是他最常用的语气，另外最多 max_tones-1 种原文有依据、"
+    "听感明显不同的语气；同义的合并。instruct 写成“请用……的语气说这句话。”。lines 只列语气不是 base 的台词。"
+)
 
 
 class RoleAgentState(TypedDict, total=False):
@@ -79,6 +92,9 @@ class RoleAgentState(TypedDict, total=False):
     replan_reply: str
     auto_replans: int
     approved: bool
+    # 语气导演：并行节点各交一份草稿，merge_tones 汇总成 角色 → {base, styles}
+    tone_drafts: Annotated[List[dict], operator.add]
+    tones: Dict[str, dict]
     trace: Annotated[List[dict], operator.add]
 
 
@@ -202,6 +218,9 @@ def apply_roster_edits(roster: List[dict], labels: Dict[int, dict], edits: List[
             if field in edit and str(edit[field]) != str(character.get(field, '')):
                 character[field] = str(edit[field])
                 changes.append(f"{character['name']}的{PROFILE_FIELD_NAMES[field]}")
+                if field == 'voice_style':
+                    # 用户亲手写的常态语气，语气导演不能改写
+                    character['style_locked'] = True
         new_name = str(edit.get('new_name') or '').strip()
         old_name = character['name']
         if not new_name or new_name == old_name or new_name in SPECIAL_SPEAKERS:
@@ -221,6 +240,86 @@ def apply_roster_edits(roster: List[dict], labels: Dict[int, dict], edits: List[
     return roster, labels, changes
 
 
+def tone_name(name: str) -> str:
+    """语气名会拼进配置名（周屿·生气），去掉分隔符并限制长度。"""
+    return re.sub(r'[\s·/|:：,，。]+', '', name or '')[:6]
+
+
+def tone_instruction(instruct: str, name: str = '') -> str:
+    """整理成 CosyVoice3 指令控制的一句话；外层的 You are a helpful assistant 与 <|endofprompt|> 由合成时补上。"""
+    text = re.sub(r'You are a helpful assistant\.?|<\|endofprompt\|>|\s+', '', instruct or '')
+    if not text:
+        return style_instruction(name)
+    if not text.startswith('请'):
+        return style_instruction(text)
+    return text if text.endswith(('。', '！', '!')) else text + '。'
+
+
+def merge_tone_drafts(roster: List[dict], labels: Dict[int, dict], drafts: List[dict], max_variants: int = 4):
+    """把各角色（可能分几次）的语气草稿合成语气表，写进台词标签。
+
+    常态语气的指令：用户在名单里亲手改过语气（style_locked）就用它，否则以导演给的为准，再没有才用 voice_style；
+    其他语气按台词数保留最多 max_variants-1 种，
+    被裁掉的、没有依据的台词都按常态读。返回 (labels, tones)，tones = 角色 → {base, styles}。
+    """
+    labels = {seg_id: dict(label) for seg_id, label in labels.items()}
+    by_name: Dict[str, List[dict]] = {}
+    for draft in sorted(drafts, key=lambda d: d.get('part', 0)):
+        by_name.setdefault(draft['name'], []).append(draft)
+
+    tones = {}
+    for character in roster:
+        name = character['name']
+        ids = [seg_id for seg_id in sorted(labels)
+               if labels[seg_id]['speaker'] == name and labels[seg_id]['category'] in SPEAKING]
+        if not ids:
+            continue
+        parts = by_name.get(name, [])
+        base = next((tone_name(d['base']) for d in parts if tone_name(d.get('base', ''))), DEFAULT_TONE)
+        instructs = {}
+        for draft in parts:
+            for style in draft.get('styles', []):
+                key = tone_name(style.get('name', ''))
+                if key and key not in instructs:
+                    instructs[key] = tone_instruction(style.get('instruct', ''), key)
+
+        valid = set(ids)
+        assigned = {}
+        for draft in parts:
+            for item in draft.get('lines', []):
+                key = tone_name(item.get('tone', ''))
+                if item.get('id') in valid and key and key != base:
+                    assigned[item['id']] = (key, (item.get('reason') or '').strip())
+        counts = Counter(key for key, _ in assigned.values())
+        keep = [key for key, _ in counts.most_common(max(0, max_variants - 1))]
+
+        # 用户在名单里亲手改的语气原样使用；否则以看过全部台词的导演为准
+        # （模型推断的 voice_style 可能只描述了某段情节的说法），没轮到导演的角色用 voice_style
+        locked = style_instruction(character.get('voice_style', '')) if character.get('style_locked') else ''
+        base_instruct = (locked or instructs.get(base) or style_instruction(character.get('voice_style', ''))
+                         or style_instruction(base if base != DEFAULT_TONE else ''))
+        shifted = 0
+        for seg_id in ids:
+            key, reason = assigned.get(seg_id, (base, ''))
+            label = labels[seg_id]
+            label.pop('tone_reason', None)
+            if key in keep:
+                shifted += 1
+                label['tone'] = key
+                if reason:
+                    label['tone_reason'] = reason
+            else:
+                label['tone'] = base
+        tones[name] = {
+            'base': base,
+            'styles': [{'name': base, 'instruct': base_instruct, 'lines': len(ids) - shifted, 'base': True}] + [
+                {'name': key, 'instruct': instructs.get(key) or style_instruction(key), 'lines': counts[key], 'base': False}
+                for key in keep
+            ],
+        }
+    return labels, tones
+
+
 class RoleAgent:
     """持有 LLM 与运行选项，节点方法共享同一份用量统计与进度回调。"""
 
@@ -234,6 +333,7 @@ class RoleAgent:
         llm=None,
         skill: Optional[Skill] = None,
         interactive: bool = False,
+        tone_direction: bool = False,
     ):
         self.settings = settings
         self.skill = skill or load_skill()
@@ -246,10 +346,13 @@ class RoleAgent:
         self.auto_cast = auto_cast
         # 校对结束后在 roster_review 暂停，等用户确认角色名单或提出意见（需要 checkpointer）
         self.interactive = interactive
+        # 名单定下后为每个角色逐句定语气（每个角色多一次模型调用），默认关闭
+        self.tone_direction = tone_direction
         # 调用次数 / token / 美元花费，by_node 按节点细分
         self.usage: Dict[str, Any] = {}
         self._tool_llm = None
         self._replan_llm = None
+        self._tone_llm = None
         self._tools_supported = True
 
     # ---------- 节点 ----------
@@ -733,6 +836,10 @@ class RoleAgent:
                 if label['speaker'] == old_name:
                     label['speaker'] = target
 
+        locked = {c['name'] for c in roster if c.get('style_locked')}
+        for character in new_roster:
+            if character['name'] in locked:
+                character['style_locked'] = True
         added = [c['name'] for c in new_roster if c['name'] not in old_names]
         recheck = {resolve_speaker(name, new_roster) for name in revision.recheck} - {''}
         recheck |= set(added) | set(removed)
@@ -836,6 +943,104 @@ class RoleAgent:
             'trace': [{'node': 'roster_review', 'message': message}],
         }
 
+    def tone_tasks(self, state: RoleAgentState) -> List[Send]:
+        """每个台词足够多的角色一个 direct_tone 任务（台词太多时分几份），LangGraph 并行执行。"""
+        segments = state['segments']
+        index = {segment['id']: i for i, segment in enumerate(segments)}
+        labels = state['labels']
+
+        def line(seg_id):
+            # 前一段（常是“某某怒道：”这类提示语或对方的话）和紧跟的叙述，是判断语气的主要依据
+            i = index[seg_id]
+            item = {'id': seg_id, 'text': segments[i]['text'][:120]}
+            if labels[seg_id]['category'] == '心理':
+                item['thought'] = True
+            if i > 0:
+                prev = segments[i - 1]
+                prev_label = labels.get(prev['id'], {})
+                who = prev_label.get('speaker') if prev_label.get('category') in SPEAKING else ''
+                item['before'] = (f"{who}：" if who else '') + prev['text'][:60]
+            if i + 1 < len(segments) and labels.get(segments[i + 1]['id'], {}).get('category') == '旁白':
+                item['after'] = segments[i + 1]['text'][:40]
+            return item
+
+        by_speaker: Dict[str, List[int]] = {}
+        for seg_id in sorted(labels):
+            if labels[seg_id]['category'] in SPEAKING:
+                by_speaker.setdefault(labels[seg_id]['speaker'], []).append(seg_id)
+        size = max(1, int(self.p['tone_batch_lines']))
+        tasks = []
+        for character in state['roster']:
+            ids = by_speaker.get(character['name'], [])
+            if len(ids) < self.p['tone_min_lines']:
+                continue
+            parts = [ids[i:i + size] for i in range(0, len(ids), size)]
+            for part, chunk in enumerate(parts):
+                profile = {k: character.get(k, '') for k in ('name', *PROFILE_FIELDS)}
+                if character.get('style_locked'):
+                    profile['voice_style_by_user'] = True
+                tasks.append(Send('direct_tone', {
+                    'character': profile,
+                    'pov': state['plan'].get('pov', ''),
+                    'notes': state['plan'].get('notes', ''),
+                    'user_feedback': list(state.get('user_feedback') or []),
+                    'lines': [line(seg_id) for seg_id in chunk],
+                    'part': part,
+                    'parts': len(parts),
+                }))
+        return tasks
+
+    def direct_tone(self, task: dict) -> dict:
+        """语气导演（并行节点，输入是 tone_tasks 发来的单个角色）：定语气表，并指出不按常态读的台词。"""
+        character = task['character']
+        name = character['name']
+        self.progress(f"为 {name} 细分语气...")
+        if self._tone_llm is None:
+            effort = self.p['tone_reasoning_effort']
+            self._tone_llm = (build_chat_model(self.settings, reasoning_effort=effort)
+                              if effort and not self._llm_injected else self.llm)
+        payload = {
+            **{k: task[k] for k in ('character', 'pov', 'notes', 'lines')},
+            'max_tones': self.p['tone_max_variants'],
+        }
+        if task.get('user_feedback'):
+            payload['user_feedback'] = task['user_feedback']
+        if task['parts'] > 1:
+            payload['part'] = f"第 {task['part'] + 1}/{task['parts']} 部分台词"
+        result = invoke_structured(self._tone_llm, ToneDirection, [
+            SystemMessage(content=self.skill.prompts.get('director') or DIRECTOR_PROMPT),
+            HumanMessage(content=_dump(payload)),
+        ], self.usage, 'direct_tone')
+
+        ids = {item['id'] for item in task['lines']}
+        lines = [{'id': item.id, 'tone': item.tone, 'reason': item.reason} for item in result.lines if item.id in ids]
+        counts = Counter(tone_name(item['tone']) for item in lines)
+        summary = '、'.join(f"{k} {v}" for k, v in counts.most_common()) or '全部常态'
+        return {
+            'tone_drafts': [{
+                'name': name, 'part': task['part'], 'base': result.base,
+                'styles': [{'name': s.name, 'instruct': s.instruct} for s in result.tones],
+                'lines': lines,
+            }],
+            'trace': [{'node': 'direct_tone', 'message': f"{name}：{len(ids)} 句，常态 {tone_name(result.base) or DEFAULT_TONE}；{summary}"}],
+        }
+
+    def merge_tones(self, state: RoleAgentState) -> dict:
+        labels, tones = merge_tone_drafts(
+            state['roster'], state['labels'], state.get('tone_drafts') or [], int(self.p['tone_max_variants']),
+        )
+        variants = {name: [s['name'] for s in t['styles'] if not s['base']] for name, t in tones.items()}
+        shifted = sum(s['lines'] for t in tones.values() for s in t['styles'] if not s['base'])
+        detail = '；'.join(f"{name} {'/'.join(v)}" for name, v in variants.items() if v)
+        return {
+            'labels': labels,
+            'tones': tones,
+            'trace': [{'node': 'merge_tones', 'message': (
+                f"语气表：{len(tones)} 个角色，{sum(map(len, variants.values()))} 种语气变体，{shifted} 句不按常态读"
+                + (f"（{detail}）" if detail else '')
+            )}],
+        }
+
     def cast_voices(self, state: RoleAgentState) -> dict:
         voice_configs = state.get('voice_configs') or []
         voice_names = [item['name'] for item in voice_configs]
@@ -913,7 +1118,13 @@ class RoleAgent:
     def route_after_label(state: RoleAgentState) -> str:
         return 'label_chunk' if state.get('chunk_queue') else 'validate'
 
-    def _finish(self, state: RoleAgentState) -> str:
+    def _finish(self, state: RoleAgentState):
+        if self.tone_direction and 'tones' not in state:
+            # 名单已定：每个角色并行定语气；没有够格的角色时直接汇总（全部按常态）
+            return self.tone_tasks(state) or 'merge_tones'
+        return self.route_after_tones(state)
+
+    def route_after_tones(self, state: RoleAgentState) -> str:
         return 'cast_voices' if self.auto_cast and state.get('voice_configs') else END
 
     def route_after_validate(self, state: RoleAgentState) -> str:
@@ -952,18 +1163,24 @@ class RoleAgent:
         graph.add_node('review_tools', self.review_tools)
         graph.add_node('replan_cast', self.replan_cast)
         graph.add_node('roster_review', self.roster_review)
+        graph.add_node('direct_tone', self.direct_tone)
+        graph.add_node('merge_tones', self.merge_tones)
         graph.add_node('cast_voices', self.cast_voices)
 
+        finish = ['direct_tone', 'merge_tones', 'cast_voices', END]
         graph.add_edge(START, 'segment')
         graph.add_edge('segment', 'plan_cast')
         graph.add_edge('plan_cast', 'label_chunk')
         graph.add_conditional_edges('label_chunk', self.route_after_label, ['label_chunk', 'validate'])
         graph.add_conditional_edges('validate', self.route_after_validate,
-                                    ['review_agent', 'replan_cast', 'roster_review', 'cast_voices', END])
+                                    ['review_agent', 'replan_cast', 'roster_review', *finish])
         graph.add_conditional_edges('review_agent', self.route_after_review, ['review_tools', 'validate'])
         graph.add_conditional_edges('review_tools', self.route_after_tools, ['review_agent', 'validate'])
         graph.add_conditional_edges('replan_cast', self.route_after_replan, ['label_chunk', 'validate'])
-        graph.add_conditional_edges('roster_review', self.route_after_roster_review, ['replan_cast', 'cast_voices', END])
+        graph.add_conditional_edges('roster_review', self.route_after_roster_review, ['replan_cast', *finish])
+        # 所有并行的 direct_tone 完成后才进入 merge_tones
+        graph.add_edge('direct_tone', 'merge_tones')
+        graph.add_conditional_edges('merge_tones', self.route_after_tones, ['cast_voices', END])
         graph.add_edge('cast_voices', END)
         return graph.compile(checkpointer=checkpointer)
 
@@ -976,5 +1193,5 @@ class RoleAgent:
                 'fallback_speaker': fallback_speaker,
                 'trace': [],
             },
-            config={'recursion_limit': 300},
+            config={'recursion_limit': 300, 'max_concurrency': self.p['max_concurrency']},
         )

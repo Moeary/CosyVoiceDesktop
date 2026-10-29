@@ -156,6 +156,17 @@ class SettingsInterface(QWidget):
         interactive_layout.addWidget(self.llm_interactive_switch)
         layout.addLayout(interactive_layout)
 
+        tone_layout = QHBoxLayout()
+        tone_label = BodyLabel("语气导演：名单确认后逐句细分每个角色的语气（每个角色多一次模型调用，角色表按语气生成指令控制变体）")
+        tone_label.setWordWrap(True)
+        self.llm_tone_switch = SwitchButton()
+        self.llm_tone_switch.checkedChanged.connect(
+            lambda checked: self.config_manager.set("llm_agent_tone_direction", checked)
+        )
+        tone_layout.addWidget(tone_label, 1)
+        tone_layout.addWidget(self.llm_tone_switch)
+        layout.addLayout(tone_layout)
+
         self.default_speaker_edit = self.create_line_setting(
             layout,
             "默认角色名称",
@@ -240,6 +251,7 @@ class SettingsInterface(QWidget):
         self.llm_agent_mode_switch.blockSignals(True)
         self.llm_auto_cast_switch.blockSignals(True)
         self.llm_interactive_switch.blockSignals(True)
+        self.llm_tone_switch.blockSignals(True)
         try:
             auto_load = self.config_manager.get("auto_load_model", False)
             self.auto_load_switch.setChecked(auto_load)
@@ -255,6 +267,7 @@ class SettingsInterface(QWidget):
             self.llm_agent_mode_switch.setChecked(self.config_manager.get("llm_agent_mode", True))
             self.llm_auto_cast_switch.setChecked(self.config_manager.get("llm_agent_auto_cast", True))
             self.llm_interactive_switch.setChecked(self.config_manager.get("llm_agent_interactive", True))
+            self.llm_tone_switch.setChecked(self.config_manager.get("llm_agent_tone_direction", False))
             self.default_speaker_edit.setText(self.config_manager.get("default_speaker_name", ""))
             self.output_path_edit.setText(self.config_manager.get("output_dir", "./output"))
         finally:
@@ -265,6 +278,7 @@ class SettingsInterface(QWidget):
             self.llm_agent_mode_switch.blockSignals(False)
             self.llm_auto_cast_switch.blockSignals(False)
             self.llm_interactive_switch.blockSignals(False)
+            self.llm_tone_switch.blockSignals(False)
 
     def save_settings(self):
         self.config_manager.config.update({
@@ -276,6 +290,7 @@ class SettingsInterface(QWidget):
             "llm_agent_mode": self.llm_agent_mode_switch.isChecked(),
             "llm_agent_auto_cast": self.llm_auto_cast_switch.isChecked(),
             "llm_agent_interactive": self.llm_interactive_switch.isChecked(),
+            "llm_agent_tone_direction": self.llm_tone_switch.isChecked(),
             "default_speaker_name": self.default_speaker_edit.text().strip(),
             "output_dir": self.output_path_edit.text().strip(),
             "auto_load_model": self.auto_load_switch.isChecked(),

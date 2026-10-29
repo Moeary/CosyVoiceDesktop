@@ -43,7 +43,11 @@ class RoleAgentSession:
         self.checkpointer = checkpointer or InMemorySaver()
         self.app = agent.build_graph(self.checkpointer)
         self.thread_id = thread_id or uuid.uuid4().hex[:16]
-        self.config = {'configurable': {'thread_id': self.thread_id}, 'recursion_limit': RECURSION_LIMIT}
+        self.config = {
+            'configurable': {'thread_id': self.thread_id},
+            'recursion_limit': RECURSION_LIMIT,
+            'max_concurrency': agent.p['max_concurrency'],
+        }
 
     def snapshot(self):
         return self.app.get_state(self.config)

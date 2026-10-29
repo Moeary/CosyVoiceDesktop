@@ -11,11 +11,14 @@ import openai
 import soundfile
 
 from core.role_agent import RoleAgent, checks
-from core.role_agent.graph import apply_roster_edits, mentioned_segments
+from core.role_agent.graph import apply_roster_edits, mentioned_segments, merge_tone_drafts, tone_instruction
 from core.role_agent.role_table import (
     best_clip_per_speaker, build_role_table, match_characters, scan_voice_library, speaker_to_config,
 )
-from core.role_agent.schemas import Character, LabelUpdate, LibraryCasting, LibraryPick, RosterRevision
+from core.role_agent.schemas import (
+    Character, LabelUpdate, LibraryCasting, LibraryPick, LineTone, RosterRevision, ToneDirection, ToneStyle,
+)
+from core.role_assigner import RoleAssignmentService
 from core.role_agent.segmenter import split_segments
 from core.role_agent.session import RoleAgentSession, open_checkpointer
 from core.role_agent.skill import load_skill
@@ -161,6 +164,7 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(state['auto_replans'], 1)
         self.assertNotIn('王家媳妇', [c['name'] for c in state['roster']])
         self.assertNotIn('voice_mapping', state)  # 没有音色配置时不选角
+        self.assertNotIn('tones', state)  # 语气导演默认关闭
         self.assertTrue(any('合并 王家媳妇→王二婶' in t['message'] for t in state['trace']))
 
     def test_auto_replan_off_for_old_skill(self):
@@ -195,6 +199,149 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(roster[0]['aliases'], ['蒙面人', '黑衣人'])
         self.assertEqual((labels[1]['speaker'], labels[2]['speaker'], roster[1]['gender']), ('柳随风', '老甲', '男'))
         self.assertEqual(len(changes), 3)
+
+
+class ToneDirector:
+    """假语气导演：带感叹号的台词判为 生气，并顺带返回一个不属于本任务的编号（应被忽略）。"""
+
+    def __init__(self, fail_once_for=None):
+        self.calls = []
+        self.fail_once_for = fail_once_for
+
+    def __call__(self, messages):
+        payload = json.loads(messages[-1].content)
+        name = payload['character']['name']
+        if name == self.fail_once_for:
+            self.fail_once_for = None
+            raise openai.APIConnectionError(request=httpx.Request('POST', 'http://fake/v1'))
+        self.calls.append(name)
+        angry = [line['id'] for line in payload['lines'] if '！' in line['text']]
+        return ToneDirection(
+            base='平静',
+            tones=[ToneStyle(name='平静', instruct='请用平静的语气说这句话。'), ToneStyle(name='生气', instruct='愤怒、提高音量')],
+            lines=[LineTone(id=i, tone='生气', reason='感叹号') for i in angry] + [LineTone(id=99999, tone='生气')],
+        )
+
+
+def speaking_lines(state):
+    counts = {}
+    for label in state['labels'].values():
+        if label['category'] in {'对话', '心理'}:
+            counts[label['speaker']] = counts.get(label['speaker'], 0) + 1
+    return counts
+
+
+class ToneTest(unittest.TestCase):
+    def test_director_fans_out_per_character(self):
+        case, segments = village()
+        llm = perfect_agent(case)
+        director = llm.responders['ToneDirection'] = ToneDirector()
+        agent = RoleAgent(SETTINGS, llm=llm, skill=load_skill(), tone_direction=True)
+        state = agent.run(case['text'], [], '')
+
+        lines = speaking_lines(state)
+        directed = {name for name, n in lines.items() if n >= agent.p['tone_min_lines'] and name in
+                    {c['name'] for c in state['roster']}}
+        self.assertEqual(sorted(director.calls), sorted(directed))  # 每个角色一个并行节点
+        self.assertEqual(agent.usage['by_node']['direct_tone']['calls'], len(directed))
+        self.assertEqual(len(state['tone_drafts']), len(directed))
+        self.assertEqual(set(state['tones']), {c['name'] for c in state['roster']})
+
+        segment_map = {s['id']: s for s in segments}
+        for seg_id, label in state['labels'].items():
+            if label['category'] not in {'对话', '心理'} or label['speaker'] not in state['tones']:
+                self.assertNotIn('tone', label)
+            elif label['speaker'] in directed:
+                expected = '生气' if '！' in segment_map[seg_id]['text'] else '平静'
+                self.assertEqual(label['tone'], expected, segment_map[seg_id]['text'])
+            else:
+                self.assertEqual(label['tone'], '常态')
+        some = next(iter(directed))
+        styles = {s['name']: s for s in state['tones'][some]['styles']}
+        self.assertEqual(styles['平静']['instruct'], '请用平静的语气说这句话。')
+        self.assertEqual(styles.get('生气', {}).get('instruct', '请用愤怒、提高音量的语气说这句话。'),
+                         '请用愤怒、提高音量的语气说这句话。')
+        self.assertTrue(any(t['node'] == 'merge_tones' for t in state['trace']))
+
+    def test_failed_branch_retries_alone(self):
+        # 并行节点里一个角色断网：已完成的角色写入检查点，续跑时只重做失败的那个
+        case, _ = village()
+        llm = perfect_agent(case)
+        director = llm.responders['ToneDirection'] = ToneDirector(fail_once_for='赵德厚')
+        session = RoleAgentSession(RoleAgent(SETTINGS, llm=llm, skill=load_skill(), tone_direction=True))
+        session.start(case['text'])
+        with self.assertRaises(openai.APIConnectionError):
+            session.resume({'action': 'approve'})
+        self.assertEqual(session.status(), 'running')
+        done_before = list(director.calls)
+        self.assertNotIn('赵德厚', done_before)
+
+        self.assertIsNone(session.retry())
+        self.assertEqual(session.status(), 'done')
+        self.assertEqual(director.calls[len(done_before):], ['赵德厚'])
+        self.assertIn('赵德厚', session.state['tones'])
+
+    def test_merge_caps_variants_and_normalizes(self):
+        roster, _, _ = apply_roster_edits(
+            [{'name': '周屿', 'aliases': [], 'voice_style': '压低嗓音，有点紧张'}, {'name': '外婆', 'aliases': [], 'voice_style': ''}],
+            {}, [{'name': '外婆', 'voice_style': '慢悠悠、带点乡音'}])
+        self.assertTrue(roster[1]['style_locked'])
+        labels = {i: {'category': '对话', 'speaker': '周屿'} for i in range(1, 11)}
+        labels[11] = {'category': '对话', 'speaker': '外婆'}
+        labels[12] = {'category': '旁白', 'speaker': '旁白'}
+        drafts = [
+            {'name': '外婆', 'part': 0, 'base': '慈爱', 'styles': [{'name': '慈爱', 'instruct': '请用慈爱、温和的语气说这句话。'}], 'lines': []},
+            {'name': '周屿', 'part': 1, 'base': '平常', 'styles': [{'name': '惊 喜', 'instruct': ''}],
+             'lines': [{'id': 9, 'tone': '惊 喜'}, {'id': 11, 'tone': '惊喜'}]},
+            {'name': '周屿', 'part': 0, 'base': '平常',
+             'styles': [{'name': '平常', 'instruct': '请用自然平和的语气说这句话'}, {'name': '压低', 'instruct': '压低嗓音、有点紧张'},
+                        {'name': '哽咽', 'instruct': '请用哽咽、带着哭腔的语气说这句话。'}],
+             'lines': [{'id': 1, 'tone': '压低', 'reason': '假扮快递员'}, {'id': 2, 'tone': '压低'}, {'id': 3, 'tone': '压低'},
+                       {'id': 5, 'tone': '哽咽'}, {'id': 6, 'tone': '哽咽'}, {'id': 7, 'tone': '笑'}, {'id': 8, 'tone': '平常'}]},
+        ]
+        merged, tones = merge_tone_drafts(roster, labels, drafts, max_variants=3)
+        styles = tones['周屿']['styles']
+        self.assertEqual([(s['name'], s['lines']) for s in styles], [('平常', 5), ('压低', 3), ('哽咽', 2)])
+        self.assertEqual(styles[0]['instruct'], '请用自然平和的语气说这句话。')  # 导演的常态优先于 voice_style
+        self.assertEqual(styles[1]['instruct'], '请用压低嗓音、有点紧张的语气说这句话。')
+        self.assertEqual((merged[1]['tone'], merged[1]['tone_reason']), ('压低', '假扮快递员'))
+        self.assertEqual((merged[7]['tone'], merged[9]['tone']), ('平常', '平常'))  # 超出上限的 笑、惊喜 回到常态
+        self.assertEqual(merged[11]['tone'], '慈爱')  # 别人的编号不算
+        # 实测发现：导演把用户亲手写的“慢悠悠、带点乡音”改写成“慈爱、温和”，丢了乡音；用户改过的常态语气必须原样保留
+        self.assertEqual(tones['外婆']['styles'][0]['instruct'], '请用慢悠悠、带点乡音的语气说这句话。')
+        self.assertNotIn('tone', merged[12])
+        self.assertEqual(tone_instruction('You are a helpful assistant. 请非常开心地说一句话。<|endofprompt|>'),
+                         '请非常开心地说一句话。')
+
+    def test_role_table_variants_and_remap(self):
+        tones = {'base': '平常', 'styles': [
+            {'name': '平常', 'instruct': '请用自然的语气说这句话。', 'lines': 5, 'base': True},
+            {'name': '压低', 'instruct': '请用压低嗓音的语气说这句话。', 'lines': 3, 'base': False},
+            {'name': '哽咽', 'instruct': '请用哽咽的语气说这句话。', 'lines': 2, 'base': False},
+        ]}
+        characters = [{'name': '周屿', 'gender': '男', 'voice_style': '紧张', 'lines': 10, 'tones': tones},
+                      {'name': '外婆', 'voice_style': '慢悠悠', 'lines': 4}]
+        existing = {'外婆': {'name': '外婆', 'prompt_audio': 'old.wav', 'prompt_text': '旧', 'color': '#336699'}}
+        rows = build_role_table(characters, narrator_config='旁白音色', existing_configs=existing)
+        by_name = {row['name']: row for row in rows}
+        self.assertEqual(list(by_name), ['周屿', '周屿·压低', '周屿·哽咽', '外婆'])
+        self.assertEqual((by_name['周屿']['mode'], by_name['周屿']['instruct_text']), ('指令控制', '请用自然的语气说这句话。'))
+        self.assertEqual(by_name['周屿·哽咽']['instruct_text'], '请用哽咽的语气说这句话。')
+        self.assertEqual(len({row['color'] for row in rows}), 4)
+        mapping = speaker_to_config(rows, '旁白音色')
+        self.assertEqual((mapping['周屿'], mapping['周屿·压低'], mapping['旁白']), ('周屿', '周屿·压低', '旁白音色'))
+
+        remapped = RoleAssignmentService.remap_assignments([
+            {'speaker_label': '周屿', 'tone': '压低'}, {'speaker_label': '周屿', 'tone': '平常'}, {'speaker_label': '外婆', 'tone': '常态'},
+        ], mapping)
+        self.assertEqual([r['suggested_voice'] for r in remapped], ['周屿·压低', '周屿', '外婆'])
+
+        # 映射到已有配置：语气变体复制所映射配置的参考音频
+        configs = {'阿哲': {'name': '阿哲', 'mode': '零样本复制', 'prompt_audio': 'a.wav', 'prompt_text': '你好', 'instruct_text': '', 'color': '#118AB2'}}
+        result = RoleAssignmentService(None).tone_rows_for_existing({'tones': {'周屿': tones}}, {'周屿': '阿哲'}, configs)
+        self.assertEqual(result['variants'], ['阿哲·压低', '阿哲·哽咽'])
+        self.assertEqual((result['rows'][0]['prompt_audio'], result['rows'][0]['mode']), ('a.wav', '指令控制'))
+        self.assertEqual(result['mapping']['周屿·哽咽'], '阿哲·哽咽')
 
 
 class RoleTableTest(unittest.TestCase):
